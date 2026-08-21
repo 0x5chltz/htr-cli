@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""
+htr — HackTrace Ranges CLI
+
+A community CLI for submitting flags to hacktrace-ranges.id,
+modeled after the `htb` CLI experience.
+
+Auth: session-cookie import (the web login uses RSA + reCAPTCHA).
+Machine discovery: parse /home/offensive HTML (DataTables <tr> rows).
+Submit flow (reverse-engineered from browser traffic):
+  1. POST /list_machine/get_inputflag  with x=<lab_id>
+  2. POST /list_machine/input_flag     with one_flag=<flag>, id_lab, CSRF
+
+Usage:
+  htr auth login                          # import session cookies
+  htr status                              # check session validity
+  htr labs                                # list all machines (from /home/offensive)
+  htr search <query>                      # find machine ID by name
+  htr submit 'FLAG{...}' --lab 4499       # submit by ID
+  htr submit 'FLAG{...}' --machine Chimera  # submit by name (fuzzy)
+"""
+
+import argparse
+import getpass
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import requests
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+BASE_URL = "https://www.hacktrace-ranges.id"
+CONFIG_DIR = Path(
+    os.environ.get("HTR_CONFIG_DIR", Path.home() / ".config" / "htr")
+)
+CONFIG_FILE = CONFIG_DIR / "config.json"
+CSRF_FIELD = "usidbauibadsdbasiubdia"
+VALID_VOTES = ["Easy", "Medium", "Hard", "Insane", "None"]
+
+# ---------------------------------------------------------------------------
+# Config helpers
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    if CONFIG_FILE.exists():
+        return json.loads(CONFIG_FILE.read_text())
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.chmod(0o700)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+    CONFIG_FILE.chmod(0o600)
+
+
+def get_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) "
+            "Gecko/20100101 Firefox/130.0"
+        ),
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "application/json;q=0.8,*/*;q=0.7"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        # Do not advertise Brotli unless a decoder is installed. Cloudflare may
+        # otherwise return raw `br` bytes that requests cannot decode.
+        "Accept-Encoding": "gzip, deflate",
+        "Origin": BASE_URL,
+    })
+    cfg = load_config()
+    for name, value in cfg.get("cookies", {}).items():
+        s.cookies.set(name, value, domain="www.hacktrace-ranges.id")
+    return s
+
+
+def is_logged_in(session: requests.Session) -> bool:
+    try:
+        r = session.get(
+            BASE_URL + "/home/offensive",
+            allow_redirects=False,
+            timeout=15,
+        )
+        if r.status_code in (301, 302):
+            loc = r.headers.get("location", "")
+            if "login" in loc.lower():
+                return False
+        return r.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Machine parser
+# ---------------------------------------------------------------------------
+
+def parse_machines(html: str) -> list[dict]:
+    """Parse <tr> rows from /home/offensive to extract machine ID, slug, name, solved status."""
+    rows = re.split(r'<tr[^>]*>', html, flags=re.I)
+    machines = []
+    seen_ids = set()
+
+    for row in rows:
+        m_view = re.search(
+            r'/list_machine/view/([a-z0-9\-]+)"[^>]*>([^<]+)</a>', row, re.I
+        )
+        m_if = re.search(r'input_flag\((\d+)\)', row)
+        m_sr = re.search(r'snap_revert\((\d+)\)', row)
+        m_cr = re.search(r'get_comment_rating\((\d+)\)', row)
+        if not m_view:
+            continue
+
+        slug = m_view.group(1)
+        name = m_view.group(2).strip()
+        lab_id = None
+        solved = False
+
+        if m_if:
+            lab_id = m_if.group(1)
+        elif m_sr:
+            lab_id = m_sr.group(1)
+            solved = True
+        elif m_cr:
+            lab_id = m_cr.group(1)
+            solved = True  # row with only get_comment_rating and no input_flag → solved
+
+        if lab_id and lab_id not in seen_ids:
+            seen_ids.add(lab_id)
+            machines.append({
+                "id": lab_id,
+                "slug": slug,
+                "name": name,
+                "solved": solved,
+            })
+
+    machines.sort(key=lambda m: int(m["id"]))
+    return machines
+
+
+def fetch_machines(session: requests.Session) -> list[dict]:
+    """Fetch /home/offensive and parse all visible machines."""
+    try:
+        r = session.get(BASE_URL + "/home/offensive", timeout=20)
+        r.raise_for_status()
+    except requests.RequestException as e:
+        print(f"❌ Error fetching machine list: {e}")
+        sys.exit(1)
+
+    machines = parse_machines(r.text)
+    if not machines:
+        print("⚠️  No machines found on /home/offensive.")
+        print("   The page may have a different structure or require login.")
+        sys.exit(1)
+
+    return machines
+
+
+# DataTables server-side endpoints (network tab -> ajax url), 8 columns each.
+AJAX_ENDPOINTS = [
+    ("/list_machine/ajax_list", "DMZ"),       # 10.x network
+    ("/list_machine/ajax_list_192", "Internal"),  # 192.x network
+]
+
+
+def _datatables_payload(length: int = 1000, columns: int = 8) -> dict:
+    """Build a DataTables server-side POST payload requesting all rows."""
+    data = {
+        "draw": "1",
+        "start": "0",
+        "length": str(length),
+        "search[value]": "",
+        "search[regex]": "false",
+    }
+    for i in range(columns):
+        data[f"columns[{i}][data]"] = str(i)
+        data[f"columns[{i}][name]"] = ""
+        data[f"columns[{i}][searchable]"] = "true"
+        data[f"columns[{i}][orderable]"] = "true"
+        data[f"columns[{i}][search][value]"] = ""
+        data[f"columns[{i}][search][regex]"] = "false"
+    return data
+
+
+def fetch_all_machines(session: requests.Session) -> list[dict]:
+    """Fetch every machine via the DataTables ajax_list endpoints.
+
+    Server-side DataTables returns JSON: {data: [[col0_html, col1, ...], ...]}.
+    Column 0 holds the name/view link; the Actions column holds
+    input_flag()/snap_revert() with the numeric lab ID. We reuse parse_machines
+    by concatenating each row's HTML cells.
+    """
+    machines: list[dict] = []
+    seen: set[str] = set()
+
+    for endpoint, net in AJAX_ENDPOINTS:
+        try:
+            r = session.post(
+                BASE_URL + endpoint,
+                data=_datatables_payload(),
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Referer": BASE_URL + "/home/offensive",
+                },
+                timeout=25,
+            )
+        except requests.RequestException:
+            continue
+        if r.status_code != 200:
+            continue
+        try:
+            payload = r.json()
+        except ValueError:
+            continue
+        rows = payload.get("data", [])
+        for row in rows:
+            # Each row is a list of HTML cell strings; join and reuse the parser.
+            row_html = "<tr>" + "".join(str(c) for c in row) + "</tr>"
+            for m in parse_machines(row_html):
+                if m["id"] not in seen:
+                    seen.add(m["id"])
+                    m["network"] = net
+                    machines.append(m)
+
+    machines.sort(key=lambda m: int(m["id"]))
+    return machines
+
+
+def discover_machines(session: requests.Session) -> tuple[list[dict], str]:
+    """Return the fullest machine list available and its discovery source.
+
+    The DataTables endpoints return every machine across pages. If they are
+    unavailable, fall back to parsing the first page of /home/offensive.
+    """
+    machines = fetch_all_machines(session)
+    if machines:
+        return machines, "DataTables API"
+    return fetch_machines(session), "HTML first page"
+
+
+def resolve_machine_id(args, machines: list[dict]) -> str:
+    """Resolve lab ID from --lab, --machine, or --slug argument."""
+    if args.lab:
+        return str(args.lab)
+
+    query = None
+    if args.machine:
+        query = args.machine
+    elif args.slug:
+        query = args.slug
+    else:
+        print("❌ Specify --lab <ID>, --machine <Name>, or --slug <slug>.")
+        sys.exit(1)
+
+    q = query.strip().lower()
+
+    # Try exact match on name first
+    for m in machines:
+        if m["name"].lower() == q:
+            return m["id"]
+
+    # Try exact match on slug
+    for m in machines:
+        if m["slug"].lower() == q:
+            return m["id"]
+
+    # Fuzzy match on name
+    candidates = [m for m in machines if q in m["name"].lower()]
+    if len(candidates) == 1:
+        print(f"  → Matched '{query}' to '{candidates[0]['name']}' (ID: {candidates[0]['id']})")
+        return candidates[0]["id"]
+    elif len(candidates) > 1:
+        print(f"❌ Multiple matches for '{query}':")
+        for m in candidates:
+            print(f"     ID {m['id']:>5}  {'SOLVED' if m['solved'] else '     '}  {m['name']}")
+        print("   Use --lab <ID> to specify exactly.")
+        sys.exit(1)
+
+    # Fuzzy match on slug
+    candidates = [m for m in machines if q in m["slug"].lower()]
+    if len(candidates) == 1:
+        return candidates[0]["id"]
+    elif len(candidates) > 1:
+        print(f"❌ Multiple slug matches for '{query}':")
+        for m in candidates:
+            print(f"     ID {m['id']:>5}  {m['slug']}")
+        print("   Use --lab <ID> to specify exactly.")
+        sys.exit(1)
+
+    print(f"❌ No machine found matching '{query}'.")
+    print("   Use `htr labs` to see available machines.")
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_auth_login(args):
+    """Interactive session cookie import."""
+    print()
+    print("  HackTrace Ranges CLI — Authentication Setup")
+    print("  " + "=" * 48)
+    print()
+    print("  The web login uses RSA-encrypted passwords + reCAPTCHA.")
+    print("  Automated login is not supported — import cookies instead.")
+    print()
+    print("  Steps:")
+    print("    1. Login at https://www.hacktrace-ranges.id/login")
+    print("    2. Open DevTools (F12) → Application (or Storage) → Cookies")
+    print("    3. Copy these three cookie values:")
+    print("         a. ci_session        (PHP session)")
+    print("         b. csrf_cookie_name  (CSRF token)")
+    print("         c. cf_clearance      (Cloudflare, optional but helps)")
+    print()
+
+    ci_session = getpass.getpass("  ci_session (hidden): ").strip()
+    csrf_cookie = getpass.getpass("  csrf_cookie_name (hidden): ").strip()
+    cf_clearance = getpass.getpass(
+        "  cf_clearance (hidden, Enter to skip): "
+    ).strip()
+
+    if not ci_session or not csrf_cookie:
+        print()
+        print("  ❌ ci_session and csrf_cookie_name are required.")
+        sys.exit(1)
+
+    cfg = load_config()
+    cfg["cookies"] = {
+        "ci_session": ci_session,
+        "csrf_cookie_name": csrf_cookie,
+        "acceptCookies": "true",
+    }
+    if cf_clearance:
+        cfg["cookies"]["cf_clearance"] = cf_clearance
+    save_config(cfg)
+
+    print()
+    session = get_session()
+    if is_logged_in(session):
+        print("  ✅ Authentication successful! Session is valid.")
+    else:
+        print("  ⚠️  Session verification failed. Cookies may be expired.")
+        print("      Re-login in your browser and try again.")
+        sys.exit(1)
+
+
+def cmd_status(args):
+    cfg = load_config()
+    if not cfg.get("cookies"):
+        print("❌ Not authenticated. Run `htr auth login` first.")
+        sys.exit(1)
+
+    session = get_session()
+    if is_logged_in(session):
+        print("✅ Session is valid. You are logged in.")
+    else:
+        print("❌ Session expired. Run `htr auth login` again.")
+        sys.exit(1)
+
+
+def cmd_labs(args):
+    cfg = load_config()
+    if not cfg.get("cookies"):
+        print("❌ Not authenticated. Run `htr auth login` first.")
+        sys.exit(1)
+
+    session = get_session()
+    if not is_logged_in(session):
+        print("❌ Session expired. Run `htr auth login` again.")
+        sys.exit(1)
+
+    machines, source = discover_machines(session)
+    total = len(machines)
+    solved = sum(1 for m in machines if m["solved"])
+
+    print()
+    print(f"  Machines ({total} discovered via {source}, {solved} solved):")
+    print()
+    print(f"  {'ID':>6}  {'NET':<9}  {'SLUG':<22}  NAME")
+    print(f"  {'-'*6}  {'-'*9}  {'-'*22}  {'-'*30}")
+    for m in machines:
+        status = "✓" if m["solved"] else " "
+        network = m.get("network", "?")
+        print(f"  {m['id']:>6}  {network:<9}  {m['slug']:<22}  {status} {m['name']}")
+
+    print()
+    print("  To submit: htr submit 'FLAG{...}' --lab <ID>")
+    print("  Or by name: htr submit 'FLAG{...}' --machine <Name>")
+
+
+def cmd_search(args):
+    cfg = load_config()
+    if not cfg.get("cookies"):
+        print("❌ Not authenticated. Run `htr auth login` first.")
+        sys.exit(1)
+
+    session = get_session()
+    if not is_logged_in(session):
+        print("❌ Session expired. Run `htr auth login` again.")
+        sys.exit(1)
+
+    query = args.query.lower().strip()
+    machines, _source = discover_machines(session)
+
+    matches = [
+        m for m in machines
+        if query in m["name"].lower() or query in m["slug"].lower()
+    ]
+
+    if not matches:
+        print(f"No machines found matching '{query}'.")
+        return
+
+    print(f"\n  {'ID':>6}  {'SOLVED':<7}  {'SLUG':<22}  NAME")
+    print(f"  {'-'*6}  {'-'*7}  {'-'*22}  {'-'*30}")
+    for m in matches:
+        solved = "✓" if m["solved"] else ""
+        print(f"  {m['id']:>6}  {solved:<7}  {m['slug']:<22}  {m['name']}")
+
+
+def cmd_submit(args):
+    flag = args.flag
+    vote = args.vote or "None"
+
+    if not args.lab and not args.machine and not args.slug:
+        print("❌ Specify a target: --lab <ID>, --machine <Name>, or --slug <slug>.")
+        print("   Example: htr submit 'FLAG{...}' --machine Chimera")
+        sys.exit(1)
+
+    if args.lab and not str(args.lab).isdigit():
+        print("❌ --lab must be a numeric machine ID (example: 4499).")
+        sys.exit(1)
+
+    if vote not in VALID_VOTES:
+        print(f"❌ Invalid vote '{vote}'. Choose: {', '.join(VALID_VOTES)}")
+        sys.exit(1)
+
+    cfg = load_config()
+    if not cfg.get("cookies"):
+        print("❌ Not authenticated. Run `htr auth login` first.")
+        sys.exit(1)
+
+    session = get_session()
+    if not is_logged_in(session):
+        print("❌ Session expired. Run `htr auth login` again.")
+        sys.exit(1)
+
+    # If --machine or --slug was given, resolve to ID
+    if args.machine or args.slug:
+        machines, _source = discover_machines(session)
+        lab_id = resolve_machine_id(args, machines)
+    else:
+        lab_id = str(args.lab)
+
+    if not session.cookies.get("csrf_cookie_name"):
+        print("❌ csrf_cookie_name not found in saved cookies.")
+        sys.exit(1)
+
+    print(f"  Submitting flag to machine ID: {lab_id}")
+    print(f"  Vote: {vote}")
+    print()
+
+    # Step 1: get_inputflag
+    try:
+        r1 = session.post(
+            BASE_URL + "/list_machine/get_inputflag",
+            data={"x": lab_id},
+            headers={
+                "X-Requested-With": "XMLHttpRequest",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Referer": BASE_URL + "/home/offensive",
+            },
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        print(f"❌ Error fetching form: {e}")
+        sys.exit(1)
+
+    if r1.status_code != 200:
+        print(f"❌ Could not fetch flag form (HTTP {r1.status_code}).")
+        sys.exit(1)
+
+    # CodeIgniter may rotate CSRF cookie after POST; read current value
+    csrf_token = session.cookies.get("csrf_cookie_name")
+    if not csrf_token:
+        print("❌ Server did not provide a usable CSRF token.")
+        sys.exit(1)
+
+    # Step 2: submit flag
+    submit_data = {
+        CSRF_FIELD: csrf_token,
+        "id_lab": lab_id,
+        "uri_view_machine": "home",
+        "lab_reverse": "",
+        "one_flag": flag,
+        "nm_vote_lab": vote,
+    }
+
+    try:
+        r2 = session.post(
+            BASE_URL + "/list_machine/input_flag",
+            data=submit_data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": BASE_URL + "/home/offensive",
+                "Upgrade-Insecure-Requests": "1",
+            },
+            timeout=15,
+            allow_redirects=True,
+        )
+    except requests.RequestException as e:
+        print(f"❌ Error submitting flag: {e}")
+        sys.exit(1)
+
+    text = r2.text.lower() if r2.text else ""
+
+    # Keywords — "solved/owned/pwned" removed from success: they appear in
+    # "already solved" pages too and would cause false-positives.
+    success = ["congrat", "correct", "selamat", "benar", "berhasil", "accepted", "pwned", "owned"]
+    fail    = ["wrong", "incorrect", "invalid", "salah", "gagal", "failed", "rejected", "expired"]
+    already = ["already", "sudah", "telah", "pernah"]
+
+    is_already = any(w in text for w in already)
+    is_fail    = any(w in text for w in fail)
+    is_success = any(w in text for w in success)
+
+    # Priority: already-solved > explicit fail > success > unknown
+    # This prevents a "wrong flag on already-solved machine" from reading as accepted.
+    if is_already and (is_fail or "solv" in text):
+        print("ℹ️  Already solved this machine.")
+    elif is_fail:
+        print("❌ Flag rejected.")
+    elif is_success:
+        print("✅ Flag accepted! Congratulations!")
+    else:
+        print(f"⚠️  Unknown response (HTTP {r2.status_code}):")
+        clean = re.sub(r'<[^>]+>', ' ', r2.text[:800])
+        clean = re.sub(r'\s+', ' ', clean).strip()
+        print(clean[:400] if clean else "(empty)")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="htr",
+        description="HackTrace Ranges CLI — submit flags for hacktrace-ranges.id",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "\nExamples:\n"
+            "  htr auth login                            # set up session\n"
+            "  htr status                                # check session\n"
+            "  htr labs                                  # list machines\n"
+            "  htr search chimera                        # find by name\n"
+            "  htr submit 'FLAG{}' --lab 4499            # submit by ID\n"
+            "  htr submit 'FLAG{}' --machine Chimera     # submit by name\n"
+            "  htr submit 'FLAG{}' --slug noextraordinary # submit by slug\n"
+            "  htr submit 'FLAG{}' --lab 4499 --vote Easy\n\n"
+            "Config: ~/.config/htr/config.json\n"
+        ),
+    )
+
+    sub = parser.add_subparsers(dest="command", help="Commands")
+
+    # auth login
+    ap = sub.add_parser("auth", help="Authentication management")
+    asp = ap.add_subparsers(dest="auth_command")
+    asp.add_parser("login", help="Import session cookies from browser")
+
+    # status
+    sub.add_parser("status", help="Check if session is still valid")
+
+    # labs
+    sub.add_parser("labs", help="List machines visible on /home/offensive")
+
+    # search
+    sp = sub.add_parser("search", help="Search machines by name or slug")
+    sp.add_argument("query", help="Machine name or slug to search for")
+
+    # submit
+    sp2 = sub.add_parser("submit", help="Submit a flag")
+    sp2.add_argument("flag", help="Flag to submit (e.g. FLAG{...})")
+    lab_group = sp2.add_mutually_exclusive_group()
+    lab_group.add_argument("--lab", "-l", help="Machine ID (numeric, e.g. 4499)")
+    lab_group.add_argument("--machine", "-m", help="Machine name (fuzzy match)")
+    lab_group.add_argument("--slug", "-s", help="Machine slug (e.g. chimera)")
+    sp2.add_argument(
+        "--vote", "-v",
+        default="None",
+        choices=VALID_VOTES,
+        help="Difficulty vote (default: None)",
+    )
+
+    args = parser.parse_args()
+
+    if args.command == "auth":
+        if args.auth_command == "login":
+            cmd_auth_login(args)
+        else:
+            ap.print_help()
+    elif args.command == "status":
+        cmd_status(args)
+    elif args.command == "labs":
+        cmd_labs(args)
+    elif args.command == "search":
+        cmd_search(args)
+    elif args.command == "submit":
+        cmd_submit(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

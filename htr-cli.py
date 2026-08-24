@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-htr — HackTrace Ranges CLI
+htr - HackTrace Ranges CLI
 
 A community CLI for submitting flags to hacktrace-ranges.id,
 modeled after the `htb` CLI experience.
@@ -83,19 +83,24 @@ def get_session() -> requests.Session:
 
 
 def is_logged_in(session: requests.Session) -> bool:
-    try:
-        r = session.get(
-            BASE_URL + "/home/offensive",
-            allow_redirects=False,
-            timeout=15,
-        )
-        if r.status_code in (301, 302):
-            loc = r.headers.get("location", "")
-            if "login" in loc.lower():
-                return False
-        return r.status_code == 200
-    except requests.RequestException:
-        return False
+    # Site now 302s /home/offensive -> /ranges for ALL cookies (even valid ones),
+    # so a 302 there is NOT a login redirect. Probe /ranges directly instead.
+    for path in ("/ranges", "/home/offensive"):
+        try:
+            r = session.get(
+                BASE_URL + path,
+                allow_redirects=False,
+                timeout=15,
+            )
+            if r.status_code in (301, 302):
+                loc = r.headers.get("location", "")
+                if "login" in loc.lower():
+                    return False
+                continue  # redirected, try next path
+            return r.status_code == 200
+        except requests.RequestException:
+            return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +135,7 @@ def parse_machines(html: str) -> list[dict]:
             solved = True
         elif m_cr:
             lab_id = m_cr.group(1)
-            solved = True  # row with only get_comment_rating and no input_flag → solved
+            solved = True  # row with only get_comment_rating and no input_flag -> solved
 
         if lab_id and lab_id not in seen_ids:
             seen_ids.add(lab_id)
@@ -151,12 +156,12 @@ def fetch_machines(session: requests.Session) -> list[dict]:
         r = session.get(BASE_URL + "/home/offensive", timeout=20)
         r.raise_for_status()
     except requests.RequestException as e:
-        print(f"❌ Error fetching machine list: {e}")
+        print(f"[X] Error fetching machine list: {e}")
         sys.exit(1)
 
     machines = parse_machines(r.text)
     if not machines:
-        print("⚠️  No machines found on /home/offensive.")
+        print("[!]  No machines found on /home/offensive.")
         print("   The page may have a different structure or require login.")
         sys.exit(1)
 
@@ -257,7 +262,7 @@ def resolve_machine_id(args, machines: list[dict]) -> str:
     elif args.slug:
         query = args.slug
     else:
-        print("❌ Specify --lab <ID>, --machine <Name>, or --slug <slug>.")
+        print("[X] Specify --lab <ID>, --machine <Name>, or --slug <slug>.")
         sys.exit(1)
 
     q = query.strip().lower()
@@ -275,10 +280,10 @@ def resolve_machine_id(args, machines: list[dict]) -> str:
     # Fuzzy match on name
     candidates = [m for m in machines if q in m["name"].lower()]
     if len(candidates) == 1:
-        print(f"  → Matched '{query}' to '{candidates[0]['name']}' (ID: {candidates[0]['id']})")
+        print(f"  -> Matched '{query}' to '{candidates[0]['name']}' (ID: {candidates[0]['id']})")
         return candidates[0]["id"]
     elif len(candidates) > 1:
-        print(f"❌ Multiple matches for '{query}':")
+        print(f"[X] Multiple matches for '{query}':")
         for m in candidates:
             print(f"     ID {m['id']:>5}  {'SOLVED' if m['solved'] else '     '}  {m['name']}")
         print("   Use --lab <ID> to specify exactly.")
@@ -289,15 +294,211 @@ def resolve_machine_id(args, machines: list[dict]) -> str:
     if len(candidates) == 1:
         return candidates[0]["id"]
     elif len(candidates) > 1:
-        print(f"❌ Multiple slug matches for '{query}':")
+        print(f"[X] Multiple slug matches for '{query}':")
         for m in candidates:
             print(f"     ID {m['id']:>5}  {m['slug']}")
         print("   Use --lab <ID> to specify exactly.")
         sys.exit(1)
 
-    print(f"❌ No machine found matching '{query}'.")
+    print(f"[X] No machine found matching '{query}'.")
     print("   Use `htr labs` to see available machines.")
     sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Cyber Spree (infra labs) - /cyberspree/view/<slug>
+#
+# Cyber Spree labs are multi-machine infrastructure environments (e.g. ApKom:
+# 4 hosts, user+root flags each). They live under /cyberspree/*, NOT under the
+# /list_machine/* endpoints used by labs/search/submit. A single flag form
+# (POST /cyberspree/input_flag) accepts every flag in the environment; the
+# server matches the flag to its checkpoint.
+# ---------------------------------------------------------------------------
+
+def _auth_session() -> requests.Session:
+    """Authenticated session or exit with a clear message."""
+    cfg = load_config()
+    if not cfg.get("cookies"):
+        print("[X] Not authenticated. Run `htr auth login` first.")
+        sys.exit(1)
+    session = get_session()
+    if not is_logged_in(session):
+        print("[X] Session expired. Run `htr auth login` again.")
+        sys.exit(1)
+    return session
+
+
+def _cs_fetch_view(session: requests.Session, slug: str) -> str:
+    r = session.get(BASE_URL + f"/cyberspree/view/{slug}", timeout=25)
+    if r.status_code == 404:
+        print(f"[X] Cyber Spree lab '{slug}' not found (HTTP 404).")
+        sys.exit(1)
+    if r.status_code != 200:
+        print(f"[X] Could not fetch lab view (HTTP {r.status_code}).")
+        sys.exit(1)
+    return r.text
+
+
+def _cs_parse_view(html: str, slug: str) -> dict:
+    """Parse a Cyber Spree view page: machines, checkpoints, progress, CSRF."""
+    data = {
+        "slug": slug,
+        "name": slug,
+        "ips": [],
+        "checkpoints": [],
+        "progress": None,
+        "csrf": None,
+        "env_id": None,
+    }
+
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
+    if m:
+        data["name"] = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+
+    # Machine list: `Machine N: <span class="badge ..."> 10.10.111.10 </span>`
+    for m in re.finditer(
+        r"Machine\s*\d+:[^<]*(?:<[^>]+>)?\s*(\d{1,3}(?:\.\d{1,3}){3})", html
+    ):
+        if m.group(1) not in data["ips"]:
+            data["ips"].append(m.group(1))
+
+    # Checkpoints: `<i class="mdi mdi-checkbox-..."></i> Checkpoint name`
+    # Unsolved icons contain "blank"/"outline"; solved ones don't.
+    for m in re.finditer(
+        r'<i class="([^"]*checkbox[^"]*)"[^>]*></i>\s*([^<]+)', html
+    ):
+        icon = m.group(1)
+        name = m.group(2).strip().replace("&amp;", "&").replace("&lt;", "<")
+        if name:
+            solved = not ("blank" in icon or "outline" in icon)
+            data["checkpoints"].append({"name": name, "solved": solved})
+
+    # Overall progress bar (first one, right under the machine list)
+    m = re.search(r'class="progress mb-0 ml-3"[\s\S]*?aria-valuenow="(\d+)"', html)
+    if m:
+        data["progress"] = int(m.group(1))
+
+    # Flag form hidden fields
+    m = re.search(r'name="' + CSRF_FIELD + r'"\s+value="([^"]+)"', html)
+    if m:
+        data["csrf"] = m.group(1)
+    m = re.search(r'name="nm_id_env"[^>]*value="([^"]+)"', html)
+    if m:
+        data["env_id"] = m.group(1)
+
+    return data
+
+
+def cmd_cs_list(args):
+    session = _auth_session()
+    r = session.get(BASE_URL + "/home/offensive", timeout=25)
+    if r.status_code != 200:
+        print(f"[X] Could not fetch /home/offensive (HTTP {r.status_code}).")
+        sys.exit(1)
+    slugs = []
+    for m in re.finditer(r'href="[^"]*/cyberspree/view/([a-z0-9\-]+)"', r.text):
+        if m.group(1) not in slugs:
+            slugs.append(m.group(1))
+    if not slugs:
+        print("No Cyber Spree labs found on /home/offensive.")
+        return
+    print(f"Cyber Spree labs ({len(slugs)}):")
+    for s in slugs:
+        print(f"  - {s}")
+    print("\nDetails: htr cs view <slug>")
+
+
+def cmd_cs_view(args):
+    session = _auth_session()
+    html = _cs_fetch_view(session, args.slug)
+    lab = _cs_parse_view(html, args.slug)
+
+    print()
+    print(f"  {lab['name']}  (Cyber Spree lab)")
+    print(f"  Slug: {lab['slug']}   Env: {lab.get('env_id') or '?'}")
+    print()
+    print(f"  Machines ({len(lab['ips'])}):")
+    for i, ip in enumerate(lab["ips"], 1):
+        print(f"    {i}. {ip}")
+    print()
+    if lab["progress"] is not None:
+        print(f"  Progress: {lab['progress']}%")
+    solved = sum(1 for c in lab["checkpoints"] if c["solved"])
+    print(f"  Checkpoints ({solved}/{len(lab['checkpoints'])} solved):")
+    for c in lab["checkpoints"]:
+        mark = "x" if c["solved"] else " "
+        print(f"    [{mark}] {c['name']}")
+    print()
+    print(f"  Submit: htr cs submit '<flag>' --slug {lab['slug']}")
+
+
+def cmd_cs_submit(args):
+    flag = args.flag
+    if not args.slug:
+        print("[X] Specify --slug <slug> (e.g. --slug apkom).")
+        sys.exit(1)
+    slug = args.slug.strip().lower()
+
+    session = _auth_session()
+
+    # Fresh CSRF + env id come from the lab view page (CI rotates CSRF after POST).
+    html = _cs_fetch_view(session, slug)
+    lab = _cs_parse_view(html, slug)
+    if not lab.get("csrf"):
+        print("[X] No CSRF token found on the lab page. Session/cookies may be stale.")
+        sys.exit(1)
+    env_id = lab.get("env_id") or "1"
+
+    print(f"  Submitting flag to Cyber Spree lab: {lab['name']} (env {env_id})")
+    print()
+
+    data = {
+        CSRF_FIELD: lab["csrf"],
+        "cs_slug": slug,
+        "nm_id_env": env_id,
+        "nm_fg": flag,
+    }
+
+    try:
+        r2 = session.post(
+            BASE_URL + "/cyberspree/input_flag",
+            data=data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": BASE_URL + f"/cyberspree/view/{slug}",
+                "Upgrade-Insecure-Requests": "1",
+            },
+            timeout=15,
+            allow_redirects=True,
+        )
+    except requests.RequestException as e:
+        print(f"[X] Error submitting flag: {e}")
+        print("   Timeout does NOT mean failure - verify on the web before retrying.")
+        sys.exit(1)
+
+    # The server redirects back to the view page; success/failure is NOT in
+    # the HTML (rendered client-side via SweetAlert from flash data). Verify
+    # by diffing lab state before vs after submission - cannot false-positive.
+    try:
+        after_html = _cs_fetch_view(session, slug)
+    except SystemExit:
+        print(f"[!]  POST accepted by server (HTTP {r2.status_code}) but state could not be re-fetched.")
+        print("   Verify the lab page manually before retrying.")
+        sys.exit(1)
+    after = _cs_parse_view(after_html, slug)
+
+    before_solved = sum(1 for c in lab["checkpoints"] if c["solved"])
+    after_solved = sum(1 for c in after["checkpoints"] if c["solved"])
+    before_prog = lab["progress"] or 0
+    after_prog = after["progress"] or 0
+
+    if before_prog == 100:
+        print("[i]  Lab already 100% solved - nothing to verify.")
+    elif after_solved > before_solved or after_prog > before_prog:
+        print("[OK] Flag accepted! Checkpoint solved.")
+    else:
+        print("[X] Flag rejected (no checkpoint change detected).")
+        print("   Note: a flag submitted before won't change progress (already solved).")
 
 
 # ---------------------------------------------------------------------------
@@ -307,15 +508,15 @@ def resolve_machine_id(args, machines: list[dict]) -> str:
 def cmd_auth_login(args):
     """Interactive session cookie import."""
     print()
-    print("  HackTrace Ranges CLI — Authentication Setup")
+    print("  HackTrace Ranges CLI - Authentication Setup")
     print("  " + "=" * 48)
     print()
     print("  The web login uses RSA-encrypted passwords + reCAPTCHA.")
-    print("  Automated login is not supported — import cookies instead.")
+    print("  Automated login is not supported - import cookies instead.")
     print()
     print("  Steps:")
     print("    1. Login at https://www.hacktrace-ranges.id/login")
-    print("    2. Open DevTools (F12) → Application (or Storage) → Cookies")
+    print("    2. Open DevTools (F12) -> Application (or Storage) -> Cookies")
     print("    3. Copy these three cookie values:")
     print("         a. ci_session        (PHP session)")
     print("         b. csrf_cookie_name  (CSRF token)")
@@ -330,7 +531,7 @@ def cmd_auth_login(args):
 
     if not ci_session or not csrf_cookie:
         print()
-        print("  ❌ ci_session and csrf_cookie_name are required.")
+        print("  [X] ci_session and csrf_cookie_name are required.")
         sys.exit(1)
 
     cfg = load_config()
@@ -346,9 +547,9 @@ def cmd_auth_login(args):
     print()
     session = get_session()
     if is_logged_in(session):
-        print("  ✅ Authentication successful! Session is valid.")
+        print("  [OK] Authentication successful! Session is valid.")
     else:
-        print("  ⚠️  Session verification failed. Cookies may be expired.")
+        print("  [!]  Session verification failed. Cookies may be expired.")
         print("      Re-login in your browser and try again.")
         sys.exit(1)
 
@@ -356,26 +557,26 @@ def cmd_auth_login(args):
 def cmd_status(args):
     cfg = load_config()
     if not cfg.get("cookies"):
-        print("❌ Not authenticated. Run `htr auth login` first.")
+        print("[X] Not authenticated. Run `htr auth login` first.")
         sys.exit(1)
 
     session = get_session()
     if is_logged_in(session):
-        print("✅ Session is valid. You are logged in.")
+        print("[OK] Session is valid. You are logged in.")
     else:
-        print("❌ Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run `htr auth login` again.")
         sys.exit(1)
 
 
 def cmd_labs(args):
     cfg = load_config()
     if not cfg.get("cookies"):
-        print("❌ Not authenticated. Run `htr auth login` first.")
+        print("[X] Not authenticated. Run `htr auth login` first.")
         sys.exit(1)
 
     session = get_session()
     if not is_logged_in(session):
-        print("❌ Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run `htr auth login` again.")
         sys.exit(1)
 
     machines, source = discover_machines(session)
@@ -388,7 +589,7 @@ def cmd_labs(args):
     print(f"  {'ID':>6}  {'NET':<9}  {'SLUG':<22}  NAME")
     print(f"  {'-'*6}  {'-'*9}  {'-'*22}  {'-'*30}")
     for m in machines:
-        status = "✓" if m["solved"] else " "
+        status = "*" if m["solved"] else " "
         network = m.get("network", "?")
         print(f"  {m['id']:>6}  {network:<9}  {m['slug']:<22}  {status} {m['name']}")
 
@@ -400,12 +601,12 @@ def cmd_labs(args):
 def cmd_search(args):
     cfg = load_config()
     if not cfg.get("cookies"):
-        print("❌ Not authenticated. Run `htr auth login` first.")
+        print("[X] Not authenticated. Run `htr auth login` first.")
         sys.exit(1)
 
     session = get_session()
     if not is_logged_in(session):
-        print("❌ Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run `htr auth login` again.")
         sys.exit(1)
 
     query = args.query.lower().strip()
@@ -423,7 +624,7 @@ def cmd_search(args):
     print(f"\n  {'ID':>6}  {'SOLVED':<7}  {'SLUG':<22}  NAME")
     print(f"  {'-'*6}  {'-'*7}  {'-'*22}  {'-'*30}")
     for m in matches:
-        solved = "✓" if m["solved"] else ""
+        solved = "*" if m["solved"] else ""
         print(f"  {m['id']:>6}  {solved:<7}  {m['slug']:<22}  {m['name']}")
 
 
@@ -432,26 +633,26 @@ def cmd_submit(args):
     vote = args.vote or "None"
 
     if not args.lab and not args.machine and not args.slug:
-        print("❌ Specify a target: --lab <ID>, --machine <Name>, or --slug <slug>.")
+        print("[X] Specify a target: --lab <ID>, --machine <Name>, or --slug <slug>.")
         print("   Example: htr submit 'FLAG{...}' --machine Chimera")
         sys.exit(1)
 
     if args.lab and not str(args.lab).isdigit():
-        print("❌ --lab must be a numeric machine ID (example: 4499).")
+        print("[X] --lab must be a numeric machine ID (example: 4499).")
         sys.exit(1)
 
     if vote not in VALID_VOTES:
-        print(f"❌ Invalid vote '{vote}'. Choose: {', '.join(VALID_VOTES)}")
+        print(f"[X] Invalid vote '{vote}'. Choose: {', '.join(VALID_VOTES)}")
         sys.exit(1)
 
     cfg = load_config()
     if not cfg.get("cookies"):
-        print("❌ Not authenticated. Run `htr auth login` first.")
+        print("[X] Not authenticated. Run `htr auth login` first.")
         sys.exit(1)
 
     session = get_session()
     if not is_logged_in(session):
-        print("❌ Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run `htr auth login` again.")
         sys.exit(1)
 
     # If --machine or --slug was given, resolve to ID
@@ -462,7 +663,7 @@ def cmd_submit(args):
         lab_id = str(args.lab)
 
     if not session.cookies.get("csrf_cookie_name"):
-        print("❌ csrf_cookie_name not found in saved cookies.")
+        print("[X] csrf_cookie_name not found in saved cookies.")
         sys.exit(1)
 
     print(f"  Submitting flag to machine ID: {lab_id}")
@@ -482,17 +683,17 @@ def cmd_submit(args):
             timeout=15,
         )
     except requests.RequestException as e:
-        print(f"❌ Error fetching form: {e}")
+        print(f"[X] Error fetching form: {e}")
         sys.exit(1)
 
     if r1.status_code != 200:
-        print(f"❌ Could not fetch flag form (HTTP {r1.status_code}).")
+        print(f"[X] Could not fetch flag form (HTTP {r1.status_code}).")
         sys.exit(1)
 
     # CodeIgniter may rotate CSRF cookie after POST; read current value
     csrf_token = session.cookies.get("csrf_cookie_name")
     if not csrf_token:
-        print("❌ Server did not provide a usable CSRF token.")
+        print("[X] Server did not provide a usable CSRF token.")
         sys.exit(1)
 
     # Step 2: submit flag
@@ -518,12 +719,12 @@ def cmd_submit(args):
             allow_redirects=True,
         )
     except requests.RequestException as e:
-        print(f"❌ Error submitting flag: {e}")
+        print(f"[X] Error submitting flag: {e}")
         sys.exit(1)
 
     text = r2.text.lower() if r2.text else ""
 
-    # Keywords — "solved/owned/pwned" removed from success: they appear in
+    # Keywords - "solved/owned/pwned" removed from success: they appear in
     # "already solved" pages too and would cause false-positives.
     success = ["congrat", "correct", "selamat", "benar", "berhasil", "accepted", "pwned", "owned"]
     fail    = ["wrong", "incorrect", "invalid", "salah", "gagal", "failed", "rejected", "expired"]
@@ -536,13 +737,13 @@ def cmd_submit(args):
     # Priority: already-solved > explicit fail > success > unknown
     # This prevents a "wrong flag on already-solved machine" from reading as accepted.
     if is_already and (is_fail or "solv" in text):
-        print("ℹ️  Already solved this machine.")
+        print("[i]  Already solved this machine.")
     elif is_fail:
-        print("❌ Flag rejected.")
+        print("[X] Flag rejected.")
     elif is_success:
-        print("✅ Flag accepted! Congratulations!")
+        print("[OK] Flag accepted! Congratulations!")
     else:
-        print(f"⚠️  Unknown response (HTTP {r2.status_code}):")
+        print(f"[!]  Unknown response (HTTP {r2.status_code}):")
         clean = re.sub(r'<[^>]+>', ' ', r2.text[:800])
         clean = re.sub(r'\s+', ' ', clean).strip()
         print(clean[:400] if clean else "(empty)")
@@ -555,7 +756,7 @@ def cmd_submit(args):
 def main():
     parser = argparse.ArgumentParser(
         prog="htr",
-        description="HackTrace Ranges CLI — submit flags for hacktrace-ranges.id",
+        description="HackTrace Ranges CLI - submit flags for hacktrace-ranges.id",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "\nExamples:\n"
@@ -566,7 +767,10 @@ def main():
             "  htr submit 'FLAG{}' --lab 4499            # submit by ID\n"
             "  htr submit 'FLAG{}' --machine Chimera     # submit by name\n"
             "  htr submit 'FLAG{}' --slug noextraordinary # submit by slug\n"
-            "  htr submit 'FLAG{}' --lab 4499 --vote Easy\n\n"
+            "  htr submit 'FLAG{}' --lab 4499 --vote Easy\n"
+            "  htr cs list                                # Cyber Spree labs\n"
+            "  htr cs view apkom                          # machines + checkpoints\n"
+            "  htr cs submit 'FLAG{}' --slug apkom        # submit to infra lab\n\n"
             "Config: ~/.config/htr/config.json\n"
         ),
     )
@@ -602,6 +806,16 @@ def main():
         help="Difficulty vote (default: None)",
     )
 
+    # cyber spree (infra labs, /cyberspree/*)
+    cs = sub.add_parser("cs", help="Cyber Spree infra labs (/cyberspree/view/<slug>)")
+    cs_sub = cs.add_subparsers(dest="cs_command", help="Cyber Spree commands")
+    cs_sub.add_parser("list", help="List Cyber Spree labs linked from /home/offensive")
+    csv = cs_sub.add_parser("view", help="Show a Cyber Spree lab (machines, checkpoints)")
+    csv.add_argument("slug", help="Lab slug (e.g. apkom)")
+    css = cs_sub.add_parser("submit", help="Submit a flag to a Cyber Spree lab")
+    css.add_argument("flag", help="Flag to submit (e.g. HTR{...})")
+    css.add_argument("--slug", "-s", required=True, help="Lab slug (e.g. apkom)")
+
     args = parser.parse_args()
 
     if args.command == "auth":
@@ -617,6 +831,15 @@ def main():
         cmd_search(args)
     elif args.command == "submit":
         cmd_submit(args)
+    elif args.command == "cs":
+        if args.cs_command == "list":
+            cmd_cs_list(args)
+        elif args.cs_command == "view":
+            cmd_cs_view(args)
+        elif args.cs_command == "submit":
+            cmd_cs_submit(args)
+        else:
+            cs.print_help()
     else:
         parser.print_help()
 

@@ -621,6 +621,7 @@ def cmd_revert(args):
         print(clean[:400] if clean else "(empty)")
 
 
+def _extract_firefox_cookies() -> dict:
     """Auto-import HackTrace cookies from the Firefox cookies database.
 
     Firefox locks cookies.sqlite while running, so copy it to a temp path

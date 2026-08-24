@@ -83,24 +83,27 @@ def get_session() -> requests.Session:
 
 
 def is_logged_in(session: requests.Session) -> bool:
-    # Site now 302s /home/offensive -> /ranges for ALL cookies (even valid ones),
-    # so a 302 there is NOT a login redirect. Probe /ranges directly instead.
-    for path in ("/ranges", "/home/offensive"):
-        try:
-            r = session.get(
-                BASE_URL + path,
-                allow_redirects=False,
-                timeout=15,
-            )
-            if r.status_code in (301, 302):
-                loc = r.headers.get("location", "")
-                if "login" in loc.lower():
-                    return False
-                continue  # redirected, try next path
-            return r.status_code == 200
-        except requests.RequestException:
-            return False
-    return False
+    # /ranges and /home/offensive are NOT reliable probes: /ranges is public
+    # (200 even when logged out) and /home/offensive 302s to /ranges for ALL
+    # cookies. The only dependable signal is /login: it returns the login page
+    # (200) when logged out, and redirects (302) away when a session is active.
+    try:
+        r = session.get(BASE_URL + "/login", allow_redirects=False, timeout=15)
+        if r.status_code in (301, 302):
+            return True   # bounced off /login -> an authenticated session exists
+        if r.status_code == 200:
+            return False  # login page was actually served -> not logged in
+    except requests.RequestException:
+        return False
+
+    # Unexpected status — fall back to the legacy /home/offensive probe.
+    try:
+        r = session.get(BASE_URL + "/home/offensive", allow_redirects=False, timeout=15)
+        if r.status_code == 200:
+            return True
+        return "login" in r.headers.get("location", "").lower()
+    except requests.RequestException:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +326,8 @@ def _auth_session() -> requests.Session:
         sys.exit(1)
     session = get_session()
     if not is_logged_in(session):
-        print("[X] Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run: htr auth login --firefox   (auto-import from Firefox)")
+        print("    or:                 htr auth login            (manual cookie entry)")
         sys.exit(1)
     return session
 
@@ -505,8 +509,68 @@ def cmd_cs_submit(args):
 # Commands
 # ---------------------------------------------------------------------------
 
+def _extract_firefox_cookies() -> dict:
+    """Auto-import HackTrace cookies from the Firefox cookies database.
+
+    Firefox locks cookies.sqlite while running, so copy it to a temp path
+    first (same trick as the browser-manual procedure, automated).
+    """
+    import glob
+    import shutil
+    import sqlite3
+    import tempfile
+
+    db_paths = glob.glob(str(Path.home() / ".mozilla/firefox/*/cookies.sqlite"))
+    if not db_paths:
+        print("[X] No Firefox profile found (~/.mozilla/firefox/*/cookies.sqlite).")
+        print("    Login to hacktrace-ranges.id in Firefox first, then retry.")
+        sys.exit(1)
+    db_path = max(db_paths, key=os.path.getmtime)
+
+    tmp = tempfile.mkdtemp(prefix="htr-cookies-")
+    tmp_db = os.path.join(tmp, "cookies.sqlite")
+    try:
+        shutil.copy2(db_path, tmp_db)
+        con = sqlite3.connect(tmp_db)
+        rows = con.execute(
+            "SELECT name, value FROM moz_cookies "
+            "WHERE host LIKE '%hacktrace-ranges.id'"
+        ).fetchall()
+        con.close()
+    except sqlite3.Error as e:
+        print(f"[X] Could not read Firefox cookies: {e}")
+        sys.exit(1)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    found = {name: value for name, value in rows}
+    wanted = ["ci_session", "csrf_cookie_name", "cf_clearance", "acceptCookies"]
+    cookies = {w: found[w] for w in wanted if w in found}
+    if not cookies.get("ci_session") or not cookies.get("csrf_cookie_name"):
+        print("[X] ci_session / csrf_cookie_name not found for hacktrace-ranges.id.")
+        print("    Login to https://www.hacktrace-ranges.id in Firefox first.")
+        sys.exit(1)
+    return cookies
+
+
 def cmd_auth_login(args):
-    """Interactive session cookie import."""
+    """Import session cookies: --firefox (auto) or interactive entry."""
+    if getattr(args, "firefox", False):
+        cookies = _extract_firefox_cookies()
+        cfg = load_config()
+        cfg["cookies"] = cookies
+        save_config(cfg)
+        print(f"  Imported cookies from Firefox: {', '.join(sorted(cookies))}")
+        print()
+        session = get_session()
+        if is_logged_in(session):
+            print("  [OK] Authentication successful! Session is valid.")
+        else:
+            print("  [!]  Cookies imported but session still invalid.")
+            print("      Re-login to the site in Firefox (fresh ci_session) and retry.")
+            sys.exit(1)
+        return
+
     print()
     print("  HackTrace Ranges CLI - Authentication Setup")
     print("  " + "=" * 48)
@@ -564,7 +628,8 @@ def cmd_status(args):
     if is_logged_in(session):
         print("[OK] Session is valid. You are logged in.")
     else:
-        print("[X] Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run: htr auth login --firefox   (auto-import from Firefox)")
+        print("    or:                 htr auth login            (manual cookie entry)")
         sys.exit(1)
 
 
@@ -576,7 +641,8 @@ def cmd_labs(args):
 
     session = get_session()
     if not is_logged_in(session):
-        print("[X] Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run: htr auth login --firefox   (auto-import from Firefox)")
+        print("    or:                 htr auth login            (manual cookie entry)")
         sys.exit(1)
 
     machines, source = discover_machines(session)
@@ -606,7 +672,8 @@ def cmd_search(args):
 
     session = get_session()
     if not is_logged_in(session):
-        print("[X] Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run: htr auth login --firefox   (auto-import from Firefox)")
+        print("    or:                 htr auth login            (manual cookie entry)")
         sys.exit(1)
 
     query = args.query.lower().strip()
@@ -652,7 +719,8 @@ def cmd_submit(args):
 
     session = get_session()
     if not is_logged_in(session):
-        print("[X] Session expired. Run `htr auth login` again.")
+        print("[X] Session expired. Run: htr auth login --firefox   (auto-import from Firefox)")
+        print("    or:                 htr auth login            (manual cookie entry)")
         sys.exit(1)
 
     # If --machine or --slug was given, resolve to ID
@@ -780,7 +848,12 @@ def main():
     # auth login
     ap = sub.add_parser("auth", help="Authentication management")
     asp = ap.add_subparsers(dest="auth_command")
-    asp.add_parser("login", help="Import session cookies from browser")
+    lp = asp.add_parser("login", help="Import session cookies from browser")
+    lp.add_argument(
+        "--firefox",
+        action="store_true",
+        help="Auto-extract cookies from Firefox (cookies.sqlite) instead of typing",
+    )
 
     # status
     sub.add_parser("status", help="Check if session is still valid")

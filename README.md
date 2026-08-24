@@ -16,7 +16,8 @@ The web login uses RSA-encrypted passwords + reCAPTCHA, so the CLI never asks
 for a password. Import session cookies from a logged-in browser instead:
 
 ```bash
-htr auth login
+htr auth login             # manual cookie entry (getpass)
+htr auth login --firefox   # auto-import from Firefox cookies.sqlite
 ```
 
 Required cookies: `ci_session`, `csrf_cookie_name` (optional: `cf_clearance`).

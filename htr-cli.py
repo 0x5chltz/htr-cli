@@ -509,7 +509,118 @@ def cmd_cs_submit(args):
 # Commands
 # ---------------------------------------------------------------------------
 
-def _extract_firefox_cookies() -> dict:
+def cmd_revert(args):
+    """Revert a machine to its initial state."""
+    if not args.lab and not args.machine and not args.slug:
+        print("[X] Specify a target: --lab <ID>, --machine <Name>, or --slug <slug>.")
+        print("   Example: htr revert --machine Revenge")
+        sys.exit(1)
+
+    if args.lab and not str(args.lab).isdigit():
+        print("[X] --lab must be a numeric machine ID (example: 4356).")
+        sys.exit(1)
+
+    cfg = load_config()
+    if not cfg.get("cookies"):
+        print("[X] Not authenticated. Run `htr auth login` first.")
+        sys.exit(1)
+
+    session = get_session()
+    if not is_logged_in(session):
+        print("[X] Session expired. Run: htr auth login --firefox")
+        sys.exit(1)
+
+    # Resolve machine ID and slug
+    slug = None
+    if args.machine or args.slug:
+        machines, _source = discover_machines(session)
+        lab_id = resolve_machine_id(args, machines)
+        # Find slug for the resolved machine
+        for m in machines:
+            if m["id"] == lab_id:
+                slug = m["slug"]
+                break
+    else:
+        lab_id = str(args.lab)
+        # Find slug from ID
+        machines, _source = discover_machines(session)
+        for m in machines:
+            if m["id"] == lab_id:
+                slug = m["slug"]
+                break
+
+    if not slug:
+        print(f"[X] Could not resolve slug for machine ID {lab_id}.")
+        sys.exit(1)
+
+    print(f"  Reverting machine: {slug} (ID: {lab_id})")
+
+    # Fetch the machine view page to get revert parameters
+    try:
+        r1 = session.get(
+            BASE_URL + f"/list_machine/view/{slug}",
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        print(f"[X] Error fetching machine page: {e}")
+        sys.exit(1)
+
+    if r1.status_code != 200:
+        print(f"[X] Could not fetch machine page (HTTP {r1.status_code}).")
+        sys.exit(1)
+
+    # Extract snap_revert parameters from the page
+    m = re.search(r"snap_revert\('([^']+)', '([^']+)', '([^']+)', '([^']+)'\)", r1.text)
+    if not m:
+        print("[X] Could not find revert parameters on page.")
+        print("   The machine may not have a revert button (already reverted?).")
+        sys.exit(1)
+
+    id_lab_revert, vm_id, id_snap, name_m = m.groups()
+    print(f"  Parameters: id_lab_revert={id_lab_revert}, vm_id={vm_id}, id_snap={id_snap}, name_m={name_m}")
+
+    # Get fresh CSRF token from cookies
+    csrf_token = session.cookies.get("csrf_cookie_name")
+    if not csrf_token:
+        print("[X] Server did not provide a usable CSRF token.")
+        sys.exit(1)
+
+    # POST revert request
+    revert_data = {
+        "id_lab_revert": id_lab_revert,
+        "vm_id": vm_id,
+        "id_snap": id_snap,
+        "name_m": name_m,
+        CSRF_FIELD: csrf_token,
+    }
+
+    try:
+        r2 = session.post(
+            BASE_URL + "/home/snapshot_revert",
+            data=revert_data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": BASE_URL + f"/list_machine/view/{slug}",
+            },
+            timeout=30,
+            allow_redirects=True,
+        )
+    except requests.RequestException as e:
+        print(f"[X] Error reverting machine: {e}")
+        sys.exit(1)
+
+    text = r2.text.lower() if r2.text else ""
+    if "success" in text or "berhasil" in text or "reverted" in text or r2.status_code == 200:
+        print("[OK] Machine reverted successfully!")
+        print("     The box is now at its initial state.")
+    else:
+        print(f"[!]  Unknown response (HTTP {r2.status_code}):")
+        clean = re.sub(r'<[^>]+>', ' ', r2.text[:800])
+        clean = re.sub(r'\s+', ' ', clean).strip()
+        print(clean[:400] if clean else "(empty)")
+
+
     """Auto-import HackTrace cookies from the Firefox cookies database.
 
     Firefox locks cookies.sqlite while running, so copy it to a temp path
@@ -879,6 +990,12 @@ def main():
         help="Difficulty vote (default: None)",
     )
 
+    # revert
+    rv = sub.add_parser("revert", help="Revert a machine to initial state")
+    rv.add_argument("--lab", "-l", help="Machine ID (numeric, e.g. 4356)")
+    rv.add_argument("--machine", "-m", help="Machine name (fuzzy match)")
+    rv.add_argument("--slug", "-s", help="Machine slug (e.g. revenge)")
+
     # cyber spree (infra labs, /cyberspree/*)
     cs = sub.add_parser("cs", help="Cyber Spree infra labs (/cyberspree/view/<slug>)")
     cs_sub = cs.add_subparsers(dest="cs_command", help="Cyber Spree commands")
@@ -904,6 +1021,8 @@ def main():
         cmd_search(args)
     elif args.command == "submit":
         cmd_submit(args)
+    elif args.command == "revert":
+        cmd_revert(args)
     elif args.command == "cs":
         if args.cs_command == "list":
             cmd_cs_list(args)
